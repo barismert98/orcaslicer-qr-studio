@@ -1,8 +1,8 @@
 """QR Studio for OrcaSlicer 2.5: content becomes a printable QR code part.
 
 Host calls happen here, on the UI thread. Builds run on one worker thread and touch only plain
-data. The content is never logged, named or stored: the one file written holds geometry only and
-is removed soon after OrcaSlicer has loaded it.
+data. The content is never logged, named or stored: the one file written holds geometry only,
+which still encodes the content, and is removed soon after OrcaSlicer has loaded it.
 """
 import dataclasses
 import os
@@ -32,10 +32,18 @@ SUPPORTED_NOZZLE = 0.4
 NOZZLE_TOLERANCE = 0.001
 DEFAULT_BED_CENTER = (128.0, 128.0)
 DEFAULT_FIRST_LAYER = 0.2
-UNKNOWN_VERSION = "2.5.0"
-FALLBACK_COLOR = "#808080"
+UNKNOWN_VERSION = "2.5.5"
+MIDDLE_GRAY = "#808080"  # where a filament without a color ranks between light and dark
 LIGHT_GRAY, DARK_GRAY = 255, 0  # what the check assumes when the colors are unknown or picked at the pause
 MISSING_SLOT = "This project has no filament {slot}. Add it in OrcaSlicer, or pick another filament."
+BLANK_OPTION = ' "\t\r\n'  # what an empty text option can still hold when it is read as text
+REFRESH_EVENTS = (
+    orca.LifecycleEvent.NewProject,
+    orca.LifecycleEvent.ProjectOpened,
+    orca.LifecycleEvent.ObjectAdded,
+    orca.LifecycleEvent.ObjectDeleted,
+    orca.LifecycleEvent.PresetSelected,
+)
 STILL_WORKING = "Still working on the last request. Try again when it has finished."
 SSID_SPACES = "The network name starts or ends with a space. Keep it only if your network's name really has one."
 
@@ -57,12 +65,23 @@ def prime_tower_on():
     return None if value is None else str(value) not in ("0", "false")
 
 
+def pause_gcode_missing():
+    """True when the printer profile holds no pause command; None when it cannot be read."""
+    value = preset_value("machine_pause_gcode")
+    return None if value is None else not str(value).strip(BLANK_OPTION)
+
+
 def printer_state():
-    return {"nozzle": first_number(preset_value("nozzle_diameter")), "tower_on": prime_tower_on()}
+    return {
+        "nozzle": first_number(preset_value("nozzle_diameter")),
+        "tower_on": prime_tower_on(),
+        "first_layer": first_number(preset_value("initial_layer_print_height")) or DEFAULT_FIRST_LAYER,
+        "pause_missing": pause_gcode_missing(),
+    }
 
 
 def filament_slots():
-    """The project's filaments, in slot order; slot numbers start at 1."""
+    """The project's filaments, in slot order; slot numbers start at 1. A color OrcaSlicer does not report is None."""
     try:
         names = list(orca.host.preset_bundle().current_filament_preset_names())
     except (RuntimeError, AttributeError):
@@ -70,7 +89,7 @@ def filament_slots():
     colors = re.findall(r"#[0-9A-Fa-f]{6}", str(preset_value("filament_colour") or ""))
     count = max(len(names), len(colors), 1)
     return [
-        {"slot": i + 1, "name": names[i] if i < len(names) else f"Filament {i + 1}", "color": colors[i] if i < len(colors) else FALLBACK_COLOR}
+        {"slot": i + 1, "name": names[i] if i < len(names) else f"Filament {i + 1}", "color": colors[i] if i < len(colors) else None}
         for i in range(count)
     ]
 
@@ -78,16 +97,24 @@ def filament_slots():
 def default_slots(filaments):
     """Dark modules on a light ground: the lightest filament carries the plate, the darkest the code."""
     def lightness(filament):
-        return relative_luminance(filament["color"])
-    return {"plate_filament": max(filaments, key=lightness)["slot"], "code_filament": min(filaments, key=lightness)["slot"]}
+        return relative_luminance(filament["color"] or MIDDLE_GRAY)
+    light = max(filaments, key=lightness)
+    others = [filament for filament in filaments if filament is not light]  # one color everywhere still means two slots
+    return {"plate_filament": light["slot"], "code_filament": min(others or [light], key=lightness)["slot"]}
 
 
-def plate_has_objects():
-    """True or False; None when the model cannot be read. Read on the UI thread only."""
+def object_count():
+    """Objects in the open project; None when the model cannot be read. Read on the UI thread only."""
     try:
-        return orca.host.model().object_count() > 0
+        return orca.host.model().object_count()
     except (RuntimeError, AttributeError):
         return None
+
+
+def host_state():
+    """What the page shows of OrcaSlicer; it asks again whenever something may have changed."""
+    filaments = filament_slots()
+    return {"printer": printer_state(), "filaments": filaments, "default_slots": default_slots(filaments), "object_count": object_count()}
 
 
 def slot_color(filaments, slot):
@@ -104,7 +131,7 @@ def bed_center():
 
 def running_version():
     try:
-        return str(orca.host.app_info()["version"])
+        return str(orca.host.app_info()["version"] or "").strip() or UNKNOWN_VERSION
     except (RuntimeError, KeyError, AttributeError):
         return UNKNOWN_VERSION
 
@@ -218,6 +245,12 @@ class QrStudioPage(orca.pages.PagesPluginCapabilityBase):
         except (ValueError, OSError) as error:
             self.post_message({"type": "error", "message": str(error)})
 
+    def on_lifecycle_event(self, event, _ctx):
+        """The tab is built once and stays open. Events can come from any thread, so the page is
+        told to ask for the state, and the host is read in on_message on the UI thread."""
+        if event in REFRESH_EVENTS:
+            self.post_message({"type": "refresh"})
+
     def _file_path(self):
         return os.path.join(orca.host.plugin.storage(), FILE_NAME)
 
@@ -231,13 +264,11 @@ class QrStudioPage(orca.pages.PagesPluginCapabilityBase):
             "shape_ranges": {shape: list(values) for shape, values in SHAPE_RANGES.items()},
             "social_networks": list(SOCIAL_NETWORKS),
             "keyring": keyring_choices(),
-            "printer": printer_state(),
-            "filaments": filament_slots(),
-            "default_slots": default_slots(filament_slots()),
+            "host": host_state(),
         })
 
     def _state(self, _data):
-        self.post_message({"type": "state", "printer": printer_state(), "filaments": filament_slots()})
+        self.post_message({"type": "state", "host": host_state()})
 
     def _busy(self):
         return self.worker is not None and self.worker.is_alive()
@@ -270,12 +301,11 @@ class QrStudioPage(orca.pages.PagesPluginCapabilityBase):
         else:
             colors = (slot_color(filaments, design.plate_filament), slot_color(filaments, design.code_filament))
             grays = (scan_check.gray_for(colors[0], LIGHT_GRAY), scan_check.gray_for(colors[1], DARK_GRAY))
-        warnings = advice.warnings_for(design, colors, printer["tower_on"])
+        warnings = advice.warnings_for(design, colors, printer["tower_on"], printer["pause_missing"])
         if nozzle_problem():
             warnings.insert(0, nozzle_problem())  # said before Add, which refuses it
         if design.single_filament:
-            first_layer = first_number(preset_value("initial_layer_print_height")) or DEFAULT_FIRST_LAYER
-            layer, z = pause_layer(design.thickness - COLOR_DEPTH, first_layer)
+            layer, z = pause_layer(design.thickness - COLOR_DEPTH, printer["first_layer"])
             warnings.append(advice.PAUSE_HINT.format(layer=layer, z=z))
         return HostView(colors=colors, grays=grays, warnings=warnings)
 
@@ -311,9 +341,9 @@ class QrStudioPage(orca.pages.PagesPluginCapabilityBase):
             self.cleanup_timer.cancel()  # an older timer must not remove this add's file
         path = self._file_path()
         remove_file(path)
-        self._start(self._build_and_place, kind, fields, design, view, path, bed_center(), running_version(), plate_has_objects())
+        self._start(self._build_and_place, kind, fields, design, view, path, bed_center(), running_version(), object_count())
 
-    def _build_and_place(self, kind, fields, design, view, path, center, version, plate_had_objects):
+    def _build_and_place(self, kind, fields, design, view, path, center, version, objects_before):
         """Runs on the worker: no host calls here."""
         message, built, result = build_job(kind, fields, design, view)
         if not result.ok:
@@ -325,7 +355,7 @@ class QrStudioPage(orca.pages.PagesPluginCapabilityBase):
             # the user imports it by hand, so it stays until the next add or the next session
             return {"type": "added", "plate": "manual", "path": path, "warnings": message["warnings"]}
         self._schedule_cleanup(path)
-        return {"type": "added", "plate": "added", "plate_had_objects": plate_had_objects, "warnings": message["warnings"]}
+        return {"type": "added", "plate": "added", "objects_before": objects_before, "warnings": message["warnings"]}
 
     def _schedule_cleanup(self, path):
         timer = threading.Timer(CLEANUP_DELAY_SECONDS, remove_file, args=(path,))

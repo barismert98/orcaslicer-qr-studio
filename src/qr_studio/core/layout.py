@@ -85,7 +85,7 @@ class Design:
             raise ValueError("Unknown shape, style or face.")
         low, high = SHAPE_RANGES[self.shape]
         if not low <= self.code_width <= high:
-            raise ValueError(f"The code width must be {low:g} to {high:g} mm for this shape.")
+            raise ValueError(f"The code size must be {low:g} to {high:g} mm for this shape.")
         self._validate_thickness()
         if self.single_filament and self.style == INLAY:
             raise ValueError("One filament needs raised modules.")

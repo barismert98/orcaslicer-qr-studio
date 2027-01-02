@@ -41,6 +41,9 @@ EVENT_INPUT_FORMAT = "%Y-%m-%d %H:%M"
 EVENT_OUTPUT_FORMAT = "%Y%m%dT%H%M%S"
 CRLF = "\r\n"
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+HOST_AND_PORT = re.compile(r"^(?:localhost|[\w-]+(?:\.[\w-]+)+):\d{1,5}(?:[/?#]|$)")  # its colon is no scheme
+LINK_WITHOUT_SCHEME = re.compile(r"^[\w-]+(?:\.[\w-]+)+/")
+NOT_IN_A_PROFILE_NAME = re.compile(r"[\s/]")
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 NUMBER = r"[-+]?\d{1,3}(?:\.\d+)?"
 COORDINATES = re.compile(rf"({NUMBER})\s*,\s*({NUMBER})")
@@ -77,9 +80,13 @@ def _escape(value: str, special: str) -> str:
     return "".join("\\" + letter if letter in special else letter for letter in value)
 
 
+def _has_scheme(link: str) -> bool:
+    return bool(SCHEME.match(link)) and not HOST_AND_PORT.match(link)
+
+
 def _link(fields: dict) -> str:
     url = _text(fields, "url")
-    return url if SCHEME.match(url) else "https://" + url
+    return url if _has_scheme(url) else "https://" + url
 
 
 def _plain_text(fields: dict) -> str:
@@ -180,12 +187,17 @@ def _event(fields: dict) -> str:
 
 def _social(fields: dict) -> str:
     handle = _text(fields, "handle")
-    if SCHEME.match(handle):
+    if _has_scheme(handle):
         return handle
+    if LINK_WITHOUT_SCHEME.match(handle):
+        return "https://" + handle
     template = SOCIAL_NETWORKS.get(str(fields.get("network") or ""))
     if template is None:
         raise PayloadError("Pick a social network.")
-    return template.format(handle=quote(handle.lstrip("@"), safe="._-"))
+    name = handle.lstrip("@")
+    if not name or NOT_IN_A_PROFILE_NAME.search(name):
+        raise PayloadError("Type the profile name alone, without spaces or slashes, or paste the whole link to the profile.")
+    return template.format(handle=quote(name, safe="._-"))
 
 
 _FORMATTERS = {
